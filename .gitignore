@@ -1,0 +1,40 @@
+# Local runtime state & private data (NEVER commit!)
+config.json
+data/
+.cache/
+archive*/
+wechat_archive*/
+export*/
+output*/
+backups/
+
+# WeChat keys & encrypted/decrypted database copies
+*keys*.json
+all_keys.json
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.jsonl
+*.zip
+*.log
+
+# Compiled macOS bundles & binaries
+*.app/
+WeChatSync.app/
+key_recovery/find_wechat_database_keys
+*.o
+*.dSYM/
+
+# Python & OS artifacts
+.venv/
+.venv*/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.DS_Store
+Thumbs.db

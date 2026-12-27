@@ -1,0 +1,26 @@
+{
+  "wechat_account_dir": "/Users/<your_user>/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/<your_wxid_hash>",
+  "keys_file": "/Users/<your_user>/.wechat-cli/all_keys.json",
+  "own_username": "",
+  "timezone": "Asia/Shanghai",
+  "poll_interval_seconds": 2.0,
+  "include_all_direct_chats": true,
+  "include_openim": true,
+  "include_kefu": true,
+  "include_filehelper": true,
+  "include_all_groups": false,
+  "exclude_usernames": [
+    "weixin"
+  ],
+  "exclude_prefixes": [
+    "gh_"
+  ],
+  "include_groups": [
+    {
+      "username": "12345678901@chatroom",
+      "label": "Example Group"
+    }
+  ],
+  "local_only": true,
+  "store_raw_json": true
+}
