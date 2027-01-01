@@ -22,5 +22,7 @@
     }
   ],
   "local_only": true,
-  "store_raw_json": true
+  "store_raw_json": true,
+  "sync_moments": true,
+  "moments_exclude_usernames": []
 }

@@ -43,6 +43,7 @@ from wechat_crypto import (
     load_unnamed_group_names,
     parse_wal_committed,
 )
+import moments_sync
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_CONFIG_PATH = Path(os.environ.get("WECHAT_ARCHIVE_CONFIG") or (ROOT / "config.json"))
@@ -95,6 +96,7 @@ class RuntimePaths:
         self.daemon_lock = self.cache_dir / "daemon.lock"
         self.state_lock = self.cache_dir / "state.lock"
         self.dec_state_json = self.cache_dir / "decryption_state.json"
+        self.moments = moments_sync.MomentsPaths(self.data_dir, self.cache_dir)
 
     def ensure_dirs(self):
         try:
@@ -746,7 +748,7 @@ class WeChatSyncEngine:
             try:
                 if attempt == 1:
                     c_path, _ = self.mirror.sync_db("contact/contact.db", force_full=True)
-                with sqlite3.connect(c_path.as_uri() + "?mode=ro", uri=True) as con:
+                with sqlite3.connect(c_path.as_uri() + "?mode=ro&immutable=1", uri=True) as con:
                     rows = con.execute(
                         "SELECT username, local_type, verify_flag, nick_name, remark FROM contact"
                     ).fetchall()
@@ -931,7 +933,7 @@ class WeChatSyncEngine:
                     db_matched_rows = 0
                     db_inserted_rows = 0
                     db_watched_tables = 0
-                    with sqlite3.connect(m_path.as_uri() + "?mode=ro", uri=True) as mcon:
+                    with sqlite3.connect(m_path.as_uri() + "?mode=ro&immutable=1", uri=True) as mcon:
                         qcheck = mcon.execute("PRAGMA quick_check").fetchall()
                         integrity = "ok" if qcheck == [("ok",)] else str(qcheck)
                         if integrity != "ok":
@@ -1152,7 +1154,7 @@ class WeChatSyncEngine:
                     break
 
                 try:
-                    with sqlite3.connect(m_path.as_uri() + "?mode=ro", uri=True) as mcon:
+                    with sqlite3.connect(m_path.as_uri() + "?mode=ro&immutable=1", uri=True) as mcon:
                         mcon.row_factory = sqlite3.Row
                         tbls = [
                             r[0]
@@ -1410,6 +1412,27 @@ def cmd_watch(args, cfg, store, paths):
     paths.daemon_pid.write_text(str(pid), encoding="utf-8")
 
     engine = WeChatSyncEngine(cfg, store, paths)
+    sns_store = None
+    sns_engine = None
+
+    def _sns_available() -> bool:
+        return (
+            bool(engine.cfg.get("sync_moments", True))
+            and (engine.mirror.db_root / "sns/sns.db").is_file()
+            and get_key_info(engine.mirror.keys, "sns/sns.db") is not None
+        )
+
+    def _ensure_sns_engine():
+        nonlocal sns_store, sns_engine
+        if sns_store is None:
+            paths.moments.ensure_dirs()
+            sns_store = moments_sync.MomentsStore(paths.moments.moments_db)
+            sns_engine = moments_sync.MomentsSyncEngine(engine.cfg, engine.mirror, sns_store, paths.moments)
+        else:
+            sns_engine.cfg = engine.cfg
+            sns_engine.mirror = engine.mirror
+        return sns_engine
+
     has_wm = store.conn.execute("SELECT COUNT(*) FROM watermarks").fetchone()[0] > 0
     if not has_wm:
         today_ts = parse_since_arg(datetime.now(tz).strftime("%Y-%m-%d"), tz)
@@ -1429,6 +1452,9 @@ def cmd_watch(args, cfg, store, paths):
         "live_messages_ingested": 0,
         "last_message_time": None,
         "last_message_chat": None,
+        "sns_sync_cycles": 0,
+        "sns_last_sync_at": None,
+        "sns_live_posts_ingested": 0,
         "last_error": None,
     }
 
@@ -1448,6 +1474,14 @@ def cmd_watch(args, cfg, store, paths):
                 "target_groups": [g.get("label") or g["username"] for g in engine.cfg.get("include_groups", [])],
             }
         )
+        if sns_store is not None:
+            payload.update(
+                {
+                    "sns_total_posts": sns_store.conn.execute("SELECT COUNT(*) FROM sns_posts").fetchone()[0],
+                    "sns_total_authors": sns_store.conn.execute("SELECT COUNT(*) FROM sns_authors").fetchone()[0],
+                    "sns_unread_for_agent": sns_store.unread_live_count("agent"),
+                }
+            )
         atomic_write_text(paths.status_json, json.dumps(payload, ensure_ascii=False, indent=2))
 
     print(f"[{started_at}] wechat_sync watch started (pid={pid}, interval={interval}s)", flush=True)
@@ -1521,6 +1555,23 @@ def cmd_watch(args, cfg, store, paths):
                     write_status()
                 elif stats["sync_cycles"] == 0:
                     write_status()
+
+                if _sns_available() and (
+                    cfg_reloaded or engine.mirror.has_source_changed("sns/sns.db")
+                ):
+                    se = _ensure_sns_engine()
+                    sns_res = se.sync_once(ingested_kind="live", export_files=True)
+                    if sns_res["mode"] != "noop":
+                        stats["sns_sync_cycles"] += 1
+                        stats["sns_last_sync_at"] = sns_res["synced_at"]
+                        stats["sns_live_posts_ingested"] += sns_res["new_posts"]
+                        if sns_res["new_posts"] > 0 or sns_res["updated_posts"] > 0:
+                            print(
+                                f"[SNS] +{sns_res['new_posts']} new, ~{sns_res['updated_posts']} updated "
+                                f"(mode={sns_res['mode']}, total={sns_res['total_posts']})",
+                                flush=True,
+                            )
+                        write_status()
             except Exception as e:
                 stats["last_error"] = f"{now_iso} {type(e).__name__}: {e}"
                 print(f"[ERR] {stats['last_error']}", file=sys.stderr, flush=True)
@@ -1534,6 +1585,8 @@ def cmd_watch(args, cfg, store, paths):
     finally:
         stats["stopped_at"] = datetime.now(tz).isoformat()
         write_status()
+        if sns_store is not None:
+            sns_store.close()
         try:
             if paths.daemon_pid.is_file() and paths.daemon_pid.read_text(encoding="utf-8").strip() == str(pid):
                 paths.daemon_pid.unlink()
@@ -1644,7 +1697,7 @@ def _safe_filename(name: str, fallback: str) -> str:
     return cleaned[:60] if cleaned else fallback
 
 
-def cmd_export_archive(args, cfg, store, _paths):
+def cmd_export_archive(args, cfg, _store, paths):
     tz = ZoneInfo(cfg["timezone"])
     out_dir = Path(args.output_dir).expanduser().resolve()
     if out_dir.exists() and not args.overwrite:
@@ -1661,153 +1714,169 @@ def cmd_export_archive(args, cfg, store, _paths):
     zip_name = f"wechat_history_full_{date_tag}.zip"
     zip_path = out_dir / zip_name
 
-    chats = store.conn.execute(
-        "SELECT * FROM chats ORDER BY is_group DESC, last_timestamp DESC, username ASC"
-    ).fetchall()
-    total_db_msgs = store.conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
-    by_source = dict(
-        store.conn.execute("SELECT source_db, COUNT(*) FROM messages GROUP BY source_db ORDER BY source_db").fetchall()
+    # Dedicated read-only WAL snapshot transaction so concurrent `watch` daemon writes
+    # never cause count mismatches between initial COUNT(*) and per-chat queries.
+    snap_conn = sqlite3.connect(
+        paths.inbox_db.as_uri() + "?mode=ro", uri=True, isolation_level=None, timeout=30.0
     )
-    by_type = dict(
-        store.conn.execute(
-            "SELECT type_name, COUNT(*) FROM messages GROUP BY type_name ORDER BY COUNT(*) DESC"
+    snap_conn.row_factory = sqlite3.Row
+    snap_conn.execute("BEGIN")
+    try:
+        chats = snap_conn.execute(
+            "SELECT * FROM chats ORDER BY is_group DESC, last_timestamp DESC, username ASC"
         ).fetchall()
-    )
+        total_db_msgs = snap_conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        by_source = dict(
+            snap_conn.execute(
+                "SELECT source_db, COUNT(*) FROM messages GROUP BY source_db ORDER BY source_db"
+            ).fetchall()
+        )
+        by_type = dict(
+            snap_conn.execute(
+                "SELECT type_name, COUNT(*) FROM messages GROUP BY type_name ORDER BY COUNT(*) DESC"
+            ).fetchall()
+        )
 
-    chat_entries = []
-    exported_msgs = 0
-    global_first = None
-    global_last = None
-    direct_count = 0
-    group_count = 0
+        chat_entries = []
+        exported_msgs = 0
+        global_first = None
+        global_last = None
+        direct_count = 0
+        group_count = 0
 
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        for c in chats:
-            uname = c["username"]
-            is_group = bool(c["is_group"])
-            if is_group:
-                group_count += 1
-            else:
-                direct_count += 1
-            subdir = "groups" if is_group else "direct"
-            safe_disp = _safe_filename(c["display_name"], uname)
-            safe_u = _safe_filename(uname, "chat")
-            arc_member = f"{subdir}/{safe_disp}__{safe_u}.jsonl"
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            for c in chats:
+                uname = c["username"]
+                is_group = bool(c["is_group"])
+                if is_group:
+                    group_count += 1
+                else:
+                    direct_count += 1
+                subdir = "groups" if is_group else "direct"
+                safe_disp = _safe_filename(c["display_name"], uname)
+                safe_u = _safe_filename(uname, "chat")
+                arc_member = f"{subdir}/{safe_disp}__{safe_u}.jsonl"
 
-            cur = store.conn.execute(
-                """
-                SELECT source_db, local_id, server_id, timestamp, time_iso, sort_seq,
-                       local_type, type_name, chat_username, chat_name, chat_kind,
-                       is_group, sender_id, sender_name, is_self, text_readable,
-                       content_raw, raw_json
-                FROM messages
-                WHERE chat_username = ?
-                ORDER BY timestamp ASC, sort_seq ASC, local_id ASC
-                """,
-                (uname,),
-            )
+                cur = snap_conn.execute(
+                    """
+                    SELECT source_db, local_id, server_id, timestamp, time_iso, sort_seq,
+                           local_type, type_name, chat_username, chat_name, chat_kind,
+                           is_group, sender_id, sender_name, is_self, text_readable,
+                           content_raw, raw_json
+                    FROM messages
+                    WHERE chat_username = ?
+                    ORDER BY timestamp ASC, sort_seq ASC, local_id ASC
+                    """,
+                    (uname,),
+                )
 
-            cnt = 0
-            first_t = None
-            last_t = None
-            sha = hashlib.sha256()
-            with zf.open(arc_member, "w", force_zip64=True) as member_f:
-                while True:
-                    batch = cur.fetchmany(4000)
-                    if not batch:
-                        break
-                    lines = []
-                    for r in batch:
-                        cnt += 1
-                        if first_t is None:
-                            first_t = r["time_iso"]
-                        last_t = r["time_iso"]
-                        sid = r["server_id"]
-                        if sid is not None and re.fullmatch(r"-?\d+", sid):
-                            sid = int(sid)
-                        obj = {
-                            "source": r["source_db"],
-                            "local_id": r["local_id"],
-                            "server_id": sid,
-                            "timestamp": r["timestamp"],
-                            "time": r["time_iso"],
-                            "sort_seq": r["sort_seq"],
-                            "type": r["local_type"],
-                            "type_name": r["type_name"],
-                            "chat_username": r["chat_username"],
-                            "chat_name": r["chat_name"],
-                            "chat_kind": r["chat_kind"],
-                            "is_group": bool(r["is_group"]),
-                            "sender_id": r["sender_id"],
-                            "sender_name": r["sender_name"],
-                            "is_self": bool(r["is_self"]),
-                            "text": r["text_readable"],
-                            "content": r["content_raw"],
-                            "raw": json.loads(r["raw_json"]) if r["raw_json"] else None,
-                        }
-                        lines.append(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
-                    chunk = ("\n".join(lines) + "\n").encode("utf-8")
-                    sha.update(chunk)
-                    member_f.write(chunk)
+                cnt = 0
+                first_t = None
+                last_t = None
+                sha = hashlib.sha256()
+                with zf.open(arc_member, "w", force_zip64=True) as member_f:
+                    while True:
+                        batch = cur.fetchmany(4000)
+                        if not batch:
+                            break
+                        lines = []
+                        for r in batch:
+                            cnt += 1
+                            if first_t is None:
+                                first_t = r["time_iso"]
+                            last_t = r["time_iso"]
+                            sid = r["server_id"]
+                            if sid is not None and re.fullmatch(r"-?\d+", sid):
+                                sid = int(sid)
+                            obj = {
+                                "source": r["source_db"],
+                                "local_id": r["local_id"],
+                                "server_id": sid,
+                                "timestamp": r["timestamp"],
+                                "time": r["time_iso"],
+                                "sort_seq": r["sort_seq"],
+                                "type": r["local_type"],
+                                "type_name": r["type_name"],
+                                "chat_username": r["chat_username"],
+                                "chat_name": r["chat_name"],
+                                "chat_kind": r["chat_kind"],
+                                "is_group": bool(r["is_group"]),
+                                "sender_id": r["sender_id"],
+                                "sender_name": r["sender_name"],
+                                "is_self": bool(r["is_self"]),
+                                "text": r["text_readable"],
+                                "content": r["content_raw"],
+                                "raw": json.loads(r["raw_json"]) if r["raw_json"] else None,
+                            }
+                            lines.append(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+                        chunk = ("\n".join(lines) + "\n").encode("utf-8")
+                        sha.update(chunk)
+                        member_f.write(chunk)
 
-            exported_msgs += cnt
-            if first_t and (global_first is None or first_t < global_first):
-                global_first = first_t
-            if last_t and (global_last is None or last_t > global_last):
-                global_last = last_t
+                exported_msgs += cnt
+                if first_t and (global_first is None or first_t < global_first):
+                    global_first = first_t
+                if last_t and (global_last is None or last_t > global_last):
+                    global_last = last_t
 
-            chat_entries.append(
-                {
-                    "username": uname,
-                    "display_name": c["display_name"],
-                    "nick_name": c["nick_name"],
-                    "remark": c["remark"],
-                    "chat_kind": c["chat_kind"],
-                    "is_group": is_group,
-                    "count": cnt,
-                    "first": first_t,
-                    "last": last_t,
-                    "archive_path": arc_member,
-                    "jsonl_sha256": sha.hexdigest(),
-                }
-            )
+                chat_entries.append(
+                    {
+                        "username": uname,
+                        "display_name": c["display_name"],
+                        "nick_name": c["nick_name"],
+                        "remark": c["remark"],
+                        "chat_kind": c["chat_kind"],
+                        "is_group": is_group,
+                        "count": cnt,
+                        "first": first_t,
+                        "last": last_t,
+                        "archive_path": arc_member,
+                        "jsonl_sha256": sha.hexdigest(),
+                    }
+                )
 
-        assert exported_msgs == total_db_msgs, f"Mismatch: exported={exported_msgs}, db={total_db_msgs}"
+            assert exported_msgs == total_db_msgs, f"Mismatch: exported={exported_msgs}, db={total_db_msgs}"
 
-        index_bytes = json.dumps(chat_entries, ensure_ascii=False, indent=2).encode("utf-8")
-        zf.writestr("chats_index.json", index_bytes)
+            index_bytes = json.dumps(chat_entries, ensure_ascii=False, indent=2).encode("utf-8")
+            zf.writestr("chats_index.json", index_bytes)
 
-        manifest = {
-            "exported_at": exported_at,
-            "timezone": cfg.get("timezone", "Asia/Shanghai"),
-            "complete": True,
-            "unreadable_databases": [],
-            "decode_failures": [],
-            "local_only": True,
-            "media_policy": "仅本地导出。图片、表情、语音、视频及附件保留占位和原始数据库元数据，未请求远程链接，未导出独立媒体文件。",
-            "scope": {
-                "direct_chats": direct_count,
-                "group_chats": group_count,
-                "total_chats": len(chat_entries),
-                "include_all_groups": bool(cfg.get("include_all_groups", False)),
-                "target_groups": cfg.get("include_groups", []),
-                "excluded_usernames": cfg.get("exclude_usernames", []),
-                "excluded_prefixes": cfg.get("exclude_prefixes", []),
-            },
-            "summary": {
-                "total_chats": len(chat_entries),
-                "direct_chats": direct_count,
-                "group_chats": group_count,
-                "total_messages": exported_msgs,
-                "first": global_first,
-                "last": global_last,
-                "by_source_db": by_source,
-                "by_type": by_type,
-            },
-            "archive_file": zip_name,
-        }
-        manifest_bytes = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
-        zf.writestr("manifest.json", manifest_bytes)
+            manifest = {
+                "exported_at": exported_at,
+                "timezone": cfg.get("timezone", "Asia/Shanghai"),
+                "complete": True,
+                "unreadable_databases": [],
+                "decode_failures": [],
+                "local_only": True,
+                "media_policy": "仅本地导出。图片、表情、语音、视频及附件保留占位和原始数据库元数据，未请求远程链接，未导出独立媒体文件。",
+                "scope": {
+                    "direct_chats": direct_count,
+                    "group_chats": group_count,
+                    "total_chats": len(chat_entries),
+                    "include_all_groups": bool(cfg.get("include_all_groups", False)),
+                    "target_groups": cfg.get("include_groups", []),
+                    "excluded_usernames": cfg.get("exclude_usernames", []),
+                    "excluded_prefixes": cfg.get("exclude_prefixes", []),
+                },
+                "summary": {
+                    "total_chats": len(chat_entries),
+                    "direct_chats": direct_count,
+                    "group_chats": group_count,
+                    "total_messages": exported_msgs,
+                    "first": global_first,
+                    "last": global_last,
+                    "by_source_db": by_source,
+                    "by_type": by_type,
+                },
+                "archive_file": zip_name,
+            }
+            manifest_bytes = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
+            zf.writestr("manifest.json", manifest_bytes)
+    finally:
+        try:
+            snap_conn.execute("COMMIT")
+        except Exception:
+            pass
+        snap_conn.close()
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         bad = zf.testzip()
@@ -1907,6 +1976,7 @@ def cmd_status(_args, cfg, store, paths):
         "agent_cursor_seq": cursor_val,
         "unread_for_agent": unread,
         "latest_message": dict(latest) if latest else None,
+        "moments": None,
         "daemon_stats": {
             k: st.get(k)
             for k in (
@@ -1917,13 +1987,212 @@ def cmd_status(_args, cfg, store, paths):
                 "sync_cycles",
                 "fast_wal_syncs",
                 "full_refresh_syncs",
+                "sns_sync_cycles",
+                "sns_last_sync_at",
+                "sns_live_posts_ingested",
                 "last_error",
             )
         }
         if st
         else None,
     }
+    if paths.moments.moments_db.is_file():
+        ms = moments_sync.MomentsStore(paths.moments.moments_db)
+        try:
+            m_latest = ms.conn.execute(
+                "SELECT seq, time_iso, author_name, post_type_name FROM sns_posts ORDER BY create_time DESC, seq DESC LIMIT 1"
+            ).fetchone()
+            out["moments"] = {
+                "enabled": bool(cfg.get("sync_moments", True)),
+                "total_posts": ms.conn.execute("SELECT COUNT(*) FROM sns_posts").fetchone()[0],
+                "total_authors": ms.conn.execute("SELECT COUNT(*) FROM sns_authors").fetchone()[0],
+                "unread_for_agent": ms.unread_live_count("agent"),
+                "latest_post": dict(m_latest) if m_latest else None,
+            }
+        finally:
+            ms.close()
     print(json.dumps(out, ensure_ascii=False, indent=2))
+
+
+def cmd_sns(args, cfg, _store, paths):
+    tz = ZoneInfo(cfg.get("timezone", "Asia/Shanghai"))
+    paths.moments.ensure_dirs()
+    ms = moments_sync.MomentsStore(paths.moments.moments_db)
+    try:
+        sub = args.sns_cmd
+        if sub == "sync":
+            mirror = DecryptedMirror(cfg, paths)
+            eng = moments_sync.MomentsSyncEngine(cfg, mirror, ms, paths.moments)
+            kind = "seed" if args.init else "live"
+            res = eng.sync_once(
+                ingested_kind=kind,
+                force_full=args.full,
+                export_files=True,
+                mark_cursor=args.init,
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return
+
+        if sub == "status":
+            total_posts = ms.conn.execute("SELECT COUNT(*) FROM sns_posts").fetchone()[0]
+            total_authors = ms.conn.execute("SELECT COUNT(*) FROM sns_authors").fetchone()[0]
+            by_kind = dict(
+                ms.conn.execute("SELECT ingested_kind, COUNT(*) FROM sns_posts GROUP BY ingested_kind").fetchall()
+            )
+            by_type = dict(
+                ms.conn.execute(
+                    "SELECT post_type_name, COUNT(*) FROM sns_posts GROUP BY post_type_name ORDER BY COUNT(*) DESC"
+                ).fetchall()
+            )
+            first_t = ms.conn.execute("SELECT MIN(time_iso) FROM sns_posts WHERE create_time > 0").fetchone()[0]
+            latest = ms.conn.execute(
+                "SELECT seq, time_iso, author_name, post_type_name FROM sns_posts ORDER BY create_time DESC, seq DESC LIMIT 1"
+            ).fetchone()
+            print(
+                json.dumps(
+                    {
+                        "total_posts": total_posts,
+                        "total_authors": total_authors,
+                        "first_time": first_t,
+                        "last_time": latest["time_iso"] if latest else None,
+                        "latest_post": dict(latest) if latest else None,
+                        "by_ingested_kind": by_kind,
+                        "by_post_type": by_type,
+                        "agent_cursor_seq": ms.get_cursor("agent"),
+                        "unread_for_agent": ms.unread_live_count("agent"),
+                        "by_person_dir": str(paths.moments.by_person_dir),
+                        "people_index": str(paths.moments.moments_index),
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return
+
+        if sub == "people":
+            clauses, params = [], []
+            if args.query:
+                q = f"%{args.query}%"
+                clauses.append("(display_name LIKE ? OR remark LIKE ? OR nick_name LIKE ? OR username LIKE ?)")
+                params.extend([q, q, q, q])
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            rows = ms.conn.execute(
+                f"SELECT * FROM sns_authors {where} ORDER BY post_count DESC, last_time DESC LIMIT ?",
+                (*params, args.limit),
+            ).fetchall()
+            for i, r in enumerate(rows, 1):
+                ft = (r["first_time"] or "")[:10]
+                lt = (r["last_time"] or "")[:10]
+                print(f"{i:3d}. {r['display_name']} ({r['username']}) | {r['post_count']:4d} 条 | {ft}..{lt}")
+            return
+
+        if sub == "person":
+            q = f"%{args.name}%"
+            authors = ms.conn.execute(
+                "SELECT * FROM sns_authors WHERE display_name LIKE ? OR remark LIKE ? OR nick_name LIKE ? OR username = ? ORDER BY post_count DESC",
+                (q, q, q, args.name),
+            ).fetchall()
+            if not authors:
+                print(f"(未找到匹配 '{args.name}' 的朋友圈作者)")
+                return
+            unames = [a["username"] for a in authors]
+            ph = ",".join("?" for _ in unames)
+            rows = ms.conn.execute(
+                f"SELECT * FROM sns_posts WHERE author_username IN ({ph}) ORDER BY create_time DESC, seq DESC LIMIT ?",
+                (*unames, args.limit),
+            ).fetchall()
+            rows = list(reversed(rows))
+            if args.json:
+                print(json.dumps([moments_sync.row_to_compact_dict(r) for r in rows], ensure_ascii=False, indent=2))
+            else:
+                if len(authors) > 1:
+                    print("匹配到多位作者：" + ", ".join(f"{a['display_name']}({a['post_count']}条)" for a in authors))
+                for r in rows:
+                    print(moments_sync.format_post_line(r, verbose=not args.brief))
+            return
+
+        if sub == "recent":
+            clauses, params = [], []
+            if args.author:
+                q = f"%{args.author}%"
+                clauses.append("(author_name LIKE ? OR author_username = ?)")
+                params.extend([q, args.author])
+            if args.since:
+                clauses.append("create_time >= ?")
+                params.append(parse_since_arg(args.since, tz))
+            if args.type:
+                clauses.append("post_type_name LIKE ?")
+                params.append(f"%{args.type}%")
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            rows = ms.conn.execute(
+                f"SELECT * FROM sns_posts {where} ORDER BY create_time DESC, seq DESC LIMIT ?",
+                (*params, args.limit),
+            ).fetchall()
+            rows = list(reversed(rows))
+            if args.json:
+                print(json.dumps([moments_sync.row_to_compact_dict(r) for r in rows], ensure_ascii=False, indent=2))
+            else:
+                for r in rows:
+                    print(moments_sync.format_post_line(r, verbose=not args.brief))
+            return
+
+        if sub == "search":
+            q = f"%{args.query}%"
+            clauses = [
+                "(text_content LIKE ? OR share_title LIKE ? OR share_desc LIKE ? "
+                "OR author_name LIKE ? OR location_poi LIKE ? OR comments_json LIKE ?)"
+            ]
+            params = [q, q, q, q, q, q]
+            if args.author:
+                clauses.append("(author_name LIKE ? OR author_username = ?)")
+                params.extend([f"%{args.author}%", args.author])
+            rows = ms.conn.execute(
+                f"SELECT * FROM sns_posts WHERE {' AND '.join(clauses)} ORDER BY create_time DESC, seq DESC LIMIT ?",
+                (*params, args.limit),
+            ).fetchall()
+            rows = list(reversed(rows))
+            if args.json:
+                print(json.dumps([moments_sync.row_to_compact_dict(r) for r in rows], ensure_ascii=False, indent=2))
+            else:
+                if not rows:
+                    print("(没有匹配的朋友圈)")
+                for r in rows:
+                    print(moments_sync.format_post_line(r, verbose=not args.brief))
+            return
+
+        if sub == "inbox":
+            if args.sync:
+                mirror = DecryptedMirror(cfg, paths)
+                moments_sync.MomentsSyncEngine(cfg, mirror, ms, paths.moments).sync_once(
+                    ingested_kind="live", export_files=True
+                )
+            cval = ms.get_cursor(args.cursor)
+            rows = ms.conn.execute(
+                "SELECT * FROM sns_posts WHERE ingested_kind='live' AND seq > ? ORDER BY seq ASC LIMIT ?",
+                (cval, args.limit),
+            ).fetchall()
+            if args.json:
+                print(json.dumps([moments_sync.row_to_compact_dict(r) for r in rows], ensure_ascii=False, indent=2))
+            else:
+                if not rows:
+                    print("(没有新的朋友圈)")
+                for r in rows:
+                    print(moments_sync.format_post_line(r, verbose=not args.brief))
+            if args.ack and rows:
+                new_c = max(int(r["seq"]) for r in rows)
+                ms.set_cursor(new_c, name=args.cursor, now_iso=datetime.now(tz).isoformat())
+                if not args.json:
+                    print(f"\n[朋友圈已确认读到 seq=#{new_c}，共 {len(rows)} 条]")
+            return
+
+        if sub == "purge":
+            mirror = DecryptedMirror(cfg, paths)
+            eng = moments_sync.MomentsSyncEngine(cfg, mirror, ms, paths.moments)
+            res = eng.purge_author(args.username)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return
+    finally:
+        ms.close()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2014,6 +2283,52 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("status", help="Show sync engine and daemon status")
     sp.set_defaults(func=cmd_status)
+
+    sp_sns = sub.add_parser("sns", help="Moments (朋友圈) read-only sync and query commands")
+    sns_sub = sp_sns.add_subparsers(dest="sns_cmd", required=True)
+    sp_sns.set_defaults(func=cmd_sns)
+
+    s1 = sns_sub.add_parser("sync", help="Sync sns/sns.db into moments.sqlite and by_person/")
+    s1.add_argument("--init", action="store_true", help="Mark synced posts as seed and advance agent cursor")
+    s1.add_argument("--full", action="store_true", help="Force full sns.db re-decrypt")
+
+    sns_sub.add_parser("status", help="Show Moments archive statistics")
+
+    s3 = sns_sub.add_parser("people", help="List all Moments authors ranked by post count")
+    s3.add_argument("--query", help="Filter author by name/remark/username")
+    s3.add_argument("--limit", type=int, default=50)
+
+    s4 = sns_sub.add_parser("person", help="Show Moments posted by a specific person")
+    s4.add_argument("name", help="Author remark, nickname, or username")
+    s4.add_argument("--limit", type=int, default=50)
+    s4.add_argument("--brief", action="store_true")
+    s4.add_argument("--json", action="store_true")
+
+    s5 = sns_sub.add_parser("recent", help="Show recent Moments across everyone")
+    s5.add_argument("--limit", type=int, default=30)
+    s5.add_argument("--author", help="Filter by author name/username")
+    s5.add_argument("--since", help="Filter since YYYY-MM-DD[ HH:MM:SS]")
+    s5.add_argument("--type", help="Filter by post type name")
+    s5.add_argument("--brief", action="store_true")
+    s5.add_argument("--json", action="store_true")
+
+    s6 = sns_sub.add_parser("search", help="Search across all Moments text, titles, locations, comments")
+    s6.add_argument("query", help="Search keyword")
+    s6.add_argument("--author", help="Filter by author")
+    s6.add_argument("--limit", type=int, default=30)
+    s6.add_argument("--brief", action="store_true")
+    s6.add_argument("--json", action="store_true")
+
+    s7 = sns_sub.add_parser("inbox", help="Show newly synced live Moments since agent cursor")
+    s7.add_argument("--cursor", default="agent")
+    s7.add_argument("--ack", action="store_true")
+    s7.add_argument("--sync", action="store_true")
+    s7.add_argument("--limit", type=int, default=100)
+    s7.add_argument("--brief", action="store_true")
+    s7.add_argument("--json", action="store_true")
+
+    s8 = sns_sub.add_parser("purge", help="Remove one author's Moments from local SQLite and JSONL files")
+    s8.add_argument("username", help="Author wxid/username to purge")
 
     return p
 

@@ -33,3 +33,5 @@ launchctl bootout gui/$(id -u)/"$LABEL"            # 停止并卸载服务
 ```
 
 > 若在未授予 FDA 时已加载服务，守护进程会自动每 10 秒重试读取检查并在 `data/status.json` 中记录状态；授权后无需重建配置，等待约 10 秒或执行 `kickstart` 即可自动开始同步。
+>
+> **重编译/更换 Python 路径后的 TCC 注意事项**：每次重新运行 `macos/build_app.sh` 重编译并 ad-hoc 重签 `WeChatSync.app`，其二进制 CDHash 都会改变，macOS TCC 会静默使原有完全磁盘访问权限失效（日志报 `SOURCE_ACCESS_ERROR PermissionError: Operation not permitted`）。此时只需在 **系统设置 → 隐私与安全性 → 完全磁盘访问权限** 中先删除（或关闭再重新开启/重新添加）`WeChatSync.app`，再执行 `launchctl kickstart -k` 即可立即恢复 `wal_fast` 实时同步。

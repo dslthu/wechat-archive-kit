@@ -1,2 +1,4 @@
 pycryptodome>=3.20.0
 zstandard>=0.22.0
+# Note: On macOS with Homebrew OpenSSL 3 (libcrypto.3.dylib), wechat_crypto.py
+# automatically falls back to OpenSSL libcrypto via ctypes if pycryptodome is absent.

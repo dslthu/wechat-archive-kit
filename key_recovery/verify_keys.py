@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Zero-leak read-only verification of local WeChat 4.x SQLCipher database keys.
+"""Zero-leak read-only verification of local WeChat 4.x SQLCipher 4 database keys.
 
-Decrypts only page 1 of `contact/contact.db` and every `message/message_*.db` in memory
-and validates the SQLite header bytes. Never prints any raw key material.
+Verifies `contact/contact.db`, every `message/message_*.db`, and `sns/sns.db` (when present)
+using SQLCipher 4 HMAC-SHA512 + page-1 SQLite header checks in memory.
+Never prints any raw key material.
 """
 
 from __future__ import annotations
@@ -43,13 +44,29 @@ def resolve_paths(args) -> tuple[Path, Path]:
     return Path(db_dir).expanduser().resolve(), Path(keys_file).expanduser().resolve()
 
 
-def verify_all_keys(db_dir: Path, keys_file: Path) -> tuple[bool, list[dict]]:
+def verify_all_keys(
+    db_dir: Path,
+    keys_file: Path,
+    *,
+    all_dbs: bool = False,
+    check_hmac: bool = True,
+) -> tuple[bool, list[dict]]:
     keys = json.loads(keys_file.read_text(encoding="utf-8"))
-    targets = ["contact/contact.db"] + sorted(
-        f"message/{p.name}"
-        for p in (db_dir / "message").glob("message_*.db")
-        if re.fullmatch(r"message_\d+\.db", p.name)
-    )
+    if all_dbs:
+        targets = sorted(
+            p.relative_to(db_dir).as_posix()
+            for p in db_dir.rglob("*.db")
+            if p.is_file()
+        )
+    else:
+        targets = ["contact/contact.db"] + sorted(
+            f"message/{p.name}"
+            for p in (db_dir / "message").glob("message_*.db")
+            if re.fullmatch(r"message_\d+\.db", p.name)
+        )
+        if (db_dir / "sns" / "sns.db").is_file():
+            targets.append("sns/sns.db")
+
     all_ok = True
     results = []
     for rel in targets:
@@ -64,7 +81,7 @@ def verify_all_keys(db_dir: Path, keys_file: Path) -> tuple[bool, list[dict]]:
             results.append({"database": rel, "status": "MISSING_KEY", "size_mib": size_mib})
             all_ok = False
             continue
-        ok = verify_page1_key(p, bytes.fromhex(info["enc_key"]))
+        ok = verify_page1_key(p, bytes.fromhex(info["enc_key"]), check_hmac=check_hmac)
         results.append(
             {"database": rel, "status": "VALID" if ok else "KEY_MISMATCH", "size_mib": size_mib}
         )
@@ -78,11 +95,22 @@ def main(argv=None) -> int:
     p.add_argument("--config", type=Path, help="Optional config.json path")
     p.add_argument("--db-dir", type=Path, help="Optional WeChat db_storage directory")
     p.add_argument("--keys-file", type=Path, help="Optional all_keys.json path")
+    p.add_argument("--all-dbs", action="store_true", help="Verify every .db file under db_storage")
+    p.add_argument(
+        "--header-only",
+        action="store_true",
+        help="Check SQLite page-1 header bytes only (skip SQLCipher 4 HMAC-SHA512 check)",
+    )
     p.add_argument("--json", action="store_true", help="Output machine-readable JSON")
     args = p.parse_args(argv)
 
     db_dir, keys_file = resolve_paths(args)
-    all_ok, results = verify_all_keys(db_dir, keys_file)
+    all_ok, results = verify_all_keys(
+        db_dir,
+        keys_file,
+        all_dbs=args.all_dbs,
+        check_hmac=not args.header_only,
+    )
     if args.json:
         print(json.dumps({"all_valid": all_ok, "results": results}, ensure_ascii=False, indent=2))
     else:

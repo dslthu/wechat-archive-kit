@@ -25,6 +25,8 @@ all_keys.json
 *.app/
 WeChatSync.app/
 key_recovery/find_wechat_database_keys
+key_recovery/keyscan_core.dylib
+*.dylib
 *.o
 *.dSYM/
 

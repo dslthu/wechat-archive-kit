@@ -166,7 +166,7 @@ def main(argv=None):
         cdec, _ = snapshot_decrypt(db_dir, "contact/contact.db", work, keys)
         if cdec is None:
             raise RuntimeError("Missing key for contact/contact.db; cannot resolve contacts")
-        with sqlite3.connect(cdec.as_uri() + "?mode=ro", uri=True) as con:
+        with sqlite3.connect(cdec.as_uri() + "?mode=ro&immutable=1", uri=True) as con:
             if con.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
                 raise RuntimeError("PRAGMA quick_check failed for contact/contact.db")
             contacts = {
@@ -203,7 +203,7 @@ def main(argv=None):
                 db_checks.append(chk)
                 continue
 
-            with sqlite3.connect(dec.as_uri() + "?mode=ro", uri=True) as mcon:
+            with sqlite3.connect(dec.as_uri() + "?mode=ro&immutable=1", uri=True) as mcon:
                 if mcon.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
                     raise RuntimeError(f"PRAGMA quick_check failed for {rel}")
                 chk["integrity"] = "ok"

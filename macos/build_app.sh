@@ -91,6 +91,8 @@ codesign --force --sign - --identifier "$BUNDLE_ID" "$APP_DIR"
 codesign --verify --deep --strict "$APP_DIR"
 
 echo "Built and signed: $APP_DIR (identifier=$BUNDLE_ID)"
+echo "Note: Recompiling changes the ad-hoc CDHash. If upgrading an existing setup,"
+echo "      remove and re-add $APP_DIR in Full Disk Access to avoid TCC PermissionError."
 
 if [[ "$INSTALL_PLIST" -eq 1 ]]; then
   PLIST_DIR="$HOME/Library/LaunchAgents"
