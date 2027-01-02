@@ -56,7 +56,7 @@ def verify_archive(archive_dir: Path, deep: bool = False) -> dict:
                 assert hashlib.sha256(raw_bytes).hexdigest() == entry["jsonl_sha256"], (
                     f"Per-chat JSONL SHA-256 mismatch: {arc_path}"
                 )
-                lines = [ln for ln in raw_bytes.decode("utf-8").splitlines() if ln]
+                lines = [ln for ln in raw_bytes.decode("utf-8").split("\n") if ln]
                 assert len(lines) == entry["count"], f"Line count mismatch: {arc_path}"
 
                 seen_ids = set()

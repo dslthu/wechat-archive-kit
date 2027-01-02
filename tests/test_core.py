@@ -482,7 +482,7 @@ class TestWeChatArchiveKit(unittest.TestCase):
         con = sqlite3.connect(str(self.plain_msg0))
         con.execute(
             f"INSERT INTO [{tbl_alice}] VALUES (?,?,?,?,?,?,?,?)",
-            (12, 700003, 1, 102, 2, 1767226800, 0, "WAL增量实时新消息测试"),
+            (12, 700003, 1, 102, 2, 1767226800, 0, "WAL增量实时新消息测试\u2028含行分隔符"),
         )
         con.commit()
         con.close()
@@ -515,7 +515,7 @@ class TestWeChatArchiveKit(unittest.TestCase):
             wechat_sync.main(["--config", str(self.config_path), "inbox", "--json", "--ack"])
         inbox_rows = json.loads(buf.getvalue())
         self.assertEqual(len(inbox_rows), 1)
-        self.assertEqual(inbox_rows[0]["text_readable"], "WAL增量实时新消息测试")
+        self.assertEqual(inbox_rows[0]["text_readable"], "WAL增量实时新消息测试\u2028含行分隔符")
 
         buf = io.StringIO()
         with redirect_stdout(buf):

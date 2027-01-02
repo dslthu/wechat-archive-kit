@@ -306,7 +306,10 @@ def main(argv=None):
                                     rec["sort_seq"],
                                     t_name,
                                     t_iso,
-                                    json.dumps(rec, ensure_ascii=False, separators=(",", ":")),
+                                    json.dumps(rec, ensure_ascii=False, separators=(",", ":"))
+                                    .replace("\u2028", "\\u2028")
+                                    .replace("\u2029", "\\u2029")
+                                    .replace("\u0085", "\\u0085"),
                                 )
                             )
                         stage.executemany(

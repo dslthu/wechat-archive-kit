@@ -1808,7 +1808,12 @@ def cmd_export_archive(args, cfg, _store, paths):
                                 "content": r["content_raw"],
                                 "raw": json.loads(r["raw_json"]) if r["raw_json"] else None,
                             }
-                            lines.append(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+                            lines.append(
+                                json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+                                .replace("\u2028", "\\u2028")
+                                .replace("\u2029", "\\u2029")
+                                .replace("\u0085", "\\u0085")
+                            )
                         chunk = ("\n".join(lines) + "\n").encode("utf-8")
                         sha.update(chunk)
                         member_f.write(chunk)
